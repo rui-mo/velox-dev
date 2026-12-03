@@ -35,6 +35,7 @@
 #include "grpc++/server_builder.h" // @manual
 #include "grpc++/server_context.h" // @manual
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/parquet/RegisterParquetWriter.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -44,6 +45,8 @@
 #include "velox/functions/sparksql/aggregates/Register.h"
 #include "velox/functions/sparksql/fuzzer/SparkQueryRunner.h"
 #include "velox/functions/sparksql/registration/Register.h"
+#include "velox/functions/sparksql/window/WindowFunctionsRegistration.h"
+#include "velox/parse/ExpressionsParser.h"
 #include "velox/parse/TypeResolver.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
@@ -238,6 +241,7 @@ class SparkQueryRunnerTest : public ::testing::Test,
     velox::functions::sparksql::registerFunctions("");
     velox::aggregate::prestosql::registerAllAggregateFunctions();
     velox::functions::aggregate::sparksql::registerAggregateFunctions("");
+    velox::functions::window::sparksql::registerWindowFunctions("");
     velox::parse::registerTypeResolver();
   }
 
@@ -434,31 +438,170 @@ DEBUG_ONLY_TEST_F(SparkQueryRunnerTest, timestampInput) {
   EXPECT_THAT(writtenTypes, testing::ElementsAre("timestamp[us, tz=UTC]"));
 }
 
-// Input that cannot be written to Parquet is reported as unsupported before
-// any request is sent to Spark.
+// Verifies that Spark accepts the SQL generated for the expressions and returns
+// the same results as Velox. This test requires a Spark coordinator running at
+// localhost, so disable it by default.
+TEST_F(SparkQueryRunnerTest, DISABLED_expressions) {
+  auto aggregatePool = rootPool_->addAggregateChild("expressions");
+  auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
+      aggregatePool.get(),
+      "localhost:15002",
+      "test",
+      "expressions",
+      std::unordered_map<std::string, std::string>{},
+      fuzzer::SparkQueryRunner::kDefaultQueryTimeout);
+
+  // The input has struct fields with case-insensitively duplicate or empty
+  // names, which Spark cannot read from Parquet, and intervals, which are
+  // written to Parquet as integers.
+  auto input = makeRowVector(
+      {"id", "c0", "c1", "b", "s", "arr", "r", "e", "iv", "dec", "a b", "tsr"},
+      {makeFlatVector<int64_t>({0, 1, 2, 3, 4}),
+       makeNullableFlatVector<int32_t>(
+           {1, -2, std::nullopt, 4, std::numeric_limits<int32_t>::max()}),
+       makeNullableFlatVector<int32_t>({3, 0, 5, std::nullopt, 1}),
+       makeNullableFlatVector<bool>({true, false, std::nullopt, true, false}),
+       makeNullableFlatVector<std::string>(
+           {"abc", "a%c", std::nullopt, "x\u00e9x", " a "}),
+       makeNullableArrayVector<int32_t>(
+           {{{1, 2}},
+            common::testutil::optionalEmpty,
+            std::nullopt,
+            {{3, std::nullopt}},
+            {{5}}}),
+       makeRowVector(
+           {"x", "X"},
+           {makeFlatVector<int32_t>({1, 2, 3, 4, 5}),
+            makeFlatVector<int32_t>({6, 7, 8, 9, 10})}),
+       makeRowVector(
+           {"", ""},
+           {makeFlatVector<int32_t>({1, 2, 3, 4, 5}),
+            makeFlatVector<std::string>({"a", "b", "c", "d", "e"})}),
+       makeNullableFlatVector<int32_t>(
+           {0, 14, std::nullopt, -3, 1'000}, INTERVAL_YEAR_MONTH()),
+       makeNullableFlatVector<int64_t>(
+           {12'345, -1, std::nullopt, 0, 99'999}, DECIMAL(10, 2)),
+       makeFlatVector<int64_t>({10, 20, 30, 40, 50}),
+       makeRowVector(
+           {"t"},
+           {makeNullableFlatVector<Timestamp>(
+               {Timestamp(0, 0),
+                Timestamp(1'700'000'000, 123'456'000),
+                Timestamp(-2'000'000'000, 0),
+                std::nullopt,
+                Timestamp(-5'000'000'000, 0)})})});
+
+  parse::ParseOptions options;
+  options.parseDecimalAsDouble = false;
+  options.parseIntegerAsBigint = false;
+  auto verify = [&](const core::PlanNodePtr& plan) {
+    SCOPED_TRACE(queryRunner->toSql(plan).value_or("<unsupported>"));
+    auto sparkResults = queryRunner->executeAndReturnVector(plan);
+    ASSERT_EQ(sparkResults.second, ReferenceQueryErrorCode::kSuccess);
+    auto veloxResults =
+        exec::test::AssertQueryBuilder(plan).copyResults(pool());
+    exec::test::assertEqualResults(sparkResults.first.value(), {veloxResults});
+  };
+
+  const std::vector<std::string> expressions{
+      "add(c0, c1)",
+      "subtract(c0, -1)",
+      "c0 IN (1, 4)",
+      "if(b, c0, c1)",
+      "CASE WHEN b THEN s WHEN NOT b THEN 'it''s' END",
+      "coalesce(c0, c1, 2)",
+      "like(s, 'a#%c', '#')",
+      "like(s, 'a%')",
+      // Backslashes in patterns without an escape character.
+      "like(s, 'a\\b')",
+      "like('a\\b', 'a\\%')",
+      "size(arr, true)",
+      "size(arr, false)",
+      "array_insert(arr, 1, c0, false)",
+      "trim('a', s)",
+      "ltrim(' ', s)",
+      "transform(arr, x -> add(x, c0))",
+      "zip_with(arr, arr, (x, y) -> multiply(x, y))",
+      "\"a b\"",
+      "e",
+      "iv",
+      "dec",
+      "add(dec, 1.5)",
+      "cast(c0 as varchar)",
+      "try_cast(s as integer)",
+      "cast(null as integer)",
+      "concat(s, '\u00e9${x}')",
+      "array_contains(arr, -3)",
+      // Offsets that are not whole hours, including a local mean time.
+      "to_json(tsr, 'Asia/Kathmandu')",
+  };
+  for (const auto& expression : expressions) {
+    verify(
+        exec::test::PlanBuilder(pool())
+            .setParseOptions(options)
+            .values({input})
+            .project({expression})
+            .planNode());
+  }
+
+  const auto rowType = asRowType(input->type());
+  const auto structColumn = std::make_shared<core::FieldAccessTypedExpr>(
+      rowType->findChild("r"), "r");
+  verify(
+      exec::test::PlanBuilder(pool())
+          .values({input})
+          .projectExpressions(
+              {std::make_shared<core::FieldAccessTypedExpr>(
+                   INTEGER(), structColumn, "X"),
+               std::make_shared<core::DereferenceTypedExpr>(
+                   INTEGER(), structColumn, 0),
+               std::make_shared<core::ConstantTypedExpr>(
+                   VARBINARY(), Variant::binary(""))})
+          .planNode());
+
+  verify(
+      exec::test::PlanBuilder(pool())
+          .values({input})
+          .singleAggregation(
+              {"b"},
+              {"sum(c0)", "count(c1)", "max(s)", "sum(distinct c1)", "count()"},
+              {"", "b", "", "", ""})
+          .planNode());
+
+  verify(
+      exec::test::PlanBuilder(pool())
+          .setParseOptions(options)
+          .values({input})
+          .window(
+              {"row_number() over (partition by b order by id)",
+               "sum(c0) over (partition by b order by id "
+               "rows between 1 preceding and current row)",
+               "nth_value(c0, 2) over (partition by b order by id "
+               "rows between unbounded preceding and unbounded following)",
+               "first_ignore_null(c1) over (partition by b order by id "
+               "rows between unbounded preceding and current row)"})
+          .planNode());
+
+  verify(
+      exec::test::PlanBuilder(pool())
+          .values({input})
+          .window(
+              {"sum(c0) over (partition by b)",
+               "count() over (partition by b)"})
+          .planNode());
+}
+
+// Input that cannot be written to Parquet, e.g. timestamps out of the
+// microsecond range, is reported as unsupported before any request is sent to
+// Spark.
 TEST_F(SparkQueryRunnerTest, unwritableInput) {
   FakeSparkConnectServer server;
   auto queryRunner =
       makeQueryRunner(server, fuzzer::SparkQueryRunner::kDefaultQueryTimeout);
-  struct TestCase {
-    std::string description;
-    VectorPtr input;
-  };
-  const std::vector<TestCase> testCases{
-      {"Timestamp out of the microsecond range",
-       makeFlatVector<Timestamp>({Timestamp::max()})},
-      {"Struct without fields",
-       std::make_shared<RowVector>(
-           pool(), ROW({}), nullptr, 1, std::vector<VectorPtr>{})},
-  };
-  for (const auto& testCase : testCases) {
-    SCOPED_TRACE(testCase.description);
-    auto result = queryRunner->executeAndReturnVector(
-        makeSelectPlan(makeRowVector({testCase.input})));
-    EXPECT_EQ(
-        result.second, ReferenceQueryErrorCode::kReferenceQueryUnsupported);
-    EXPECT_FALSE(result.first.has_value());
-  }
+  auto result = queryRunner->executeAndReturnVector(makeSelectPlan(
+      makeRowVector({makeFlatVector<Timestamp>({Timestamp::max()})})));
+  EXPECT_EQ(result.second, ReferenceQueryErrorCode::kReferenceQueryUnsupported);
+  EXPECT_FALSE(result.first.has_value());
   EXPECT_THAT(server.requests(), testing::IsEmpty());
 }
 
@@ -649,7 +792,7 @@ TEST_F(SparkQueryRunnerTest, queryTimeout) {
           testing::StartsWith(
               "ExecutePlan: CREATE OR REPLACE TEMPORARY VIEW t_0 "),
           "Config",
-          "ExecutePlan: SELECT c0 as c0 FROM (t_0)",
+          "ExecutePlan: SELECT c0 AS c0 FROM (t_0)",
           "Interrupt: INTERRUPT_TYPE_ALL"));
 
   VELOX_ASSERT_USER_THROW(
@@ -763,7 +906,7 @@ TEST_F(SparkQueryRunnerTest, toSql) {
                   .planNode();
   EXPECT_EQ(
       queryRunner->toSql(plan),
-      "SELECT c1, avg(c0) as a0 FROM (tmp) GROUP BY c1");
+      "SELECT c1, avg(c0) AS a0 FROM (tmp) GROUP BY c1");
 
   plan = exec::test::PlanBuilder()
              .tableScan("tmp", dataType)
@@ -772,7 +915,7 @@ TEST_F(SparkQueryRunnerTest, toSql) {
              .planNode();
   EXPECT_EQ(
       queryRunner->toSql(plan),
-      "SELECT (a0 / c1) as p0 FROM (SELECT c1, sum(c0) as a0 FROM (tmp) GROUP BY c1)");
+      "SELECT (a0 / c1) AS p0 FROM (SELECT c1, sum(c0) AS a0 FROM (tmp) GROUP BY c1)");
 
   plan = exec::test::PlanBuilder()
              .tableScan("tmp", dataType)
@@ -780,7 +923,7 @@ TEST_F(SparkQueryRunnerTest, toSql) {
              .planNode();
   EXPECT_EQ(
       queryRunner->toSql(plan),
-      "SELECT avg(c0) filter (where c2) as a0, avg(c1) as a1 FROM (tmp)");
+      "SELECT avg(c0) FILTER (WHERE c2) AS a0, avg(c1) AS a1 FROM (tmp)");
 
   auto data =
       makeRowVector({makeFlatVector<int64_t>({}), makeFlatVector<int64_t>({})});
@@ -789,7 +932,7 @@ TEST_F(SparkQueryRunnerTest, toSql) {
              .singleAggregation({}, {"sum(distinct c0)"})
              .planNode();
   EXPECT_EQ(
-      queryRunner->toSql(plan), "SELECT sum(distinct c0) as a0 FROM (t_0)");
+      queryRunner->toSql(plan), "SELECT sum(DISTINCT c0) AS a0 FROM (t_0)");
 
   // Plans with nodes or expressions that cannot be converted to Spark SQL.
   plan = exec::test::PlanBuilder()
@@ -799,18 +942,102 @@ TEST_F(SparkQueryRunnerTest, toSql) {
   EXPECT_EQ(queryRunner->toSql(plan), std::nullopt);
   plan = exec::test::PlanBuilder()
              .tableScan("tmp", dataType)
-             .project({"1"})
+             .singleAggregation({}, {"array_agg(c0 ORDER BY c1)"})
+             .planNode();
+  EXPECT_EQ(queryRunner->toSql(plan), std::nullopt);
+  plan = exec::test::PlanBuilder()
+             .values({data})
+             .partialAggregation({}, {"sum(c0)"})
              .planNode();
   EXPECT_EQ(queryRunner->toSql(plan), std::nullopt);
 
-  // Other errors are thrown.
   plan = exec::test::PlanBuilder()
-             .tableScan("tmp", dataType)
-             .singleAggregation({}, {"array_agg(c0 ORDER BY c1)"})
+             .values({data})
+             .window(
+                 {"sum(c1) over (partition by c0 order by c1 desc nulls first "
+                  "rows between 1 preceding and current row)",
+                  "rank() over (partition by c0 order by c1 desc nulls first)"})
+             .planNode();
+  EXPECT_EQ(
+      queryRunner->toSql(plan),
+      "SELECT c0, c1, sum(c1) OVER (PARTITION BY c0 ORDER BY c1 DESC NULLS "
+      "FIRST ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS w0, rank() OVER "
+      "(PARTITION BY c0 ORDER BY c1 DESC NULLS FIRST) AS w1 FROM (t_0)");
+
+  // Without sorting keys, the frames include all rows of the partition, which
+  // are peers.
+  plan = exec::test::PlanBuilder()
+             .values({data})
+             .window(
+                 {"sum(c1) over (partition by c0)",
+                  "count() over (partition by c0)"})
+             .planNode();
+  EXPECT_EQ(
+      queryRunner->toSql(plan),
+      "SELECT c0, c1, sum(c1) OVER (PARTITION BY c0 RANGE BETWEEN UNBOUNDED "
+      "PRECEDING AND UNBOUNDED FOLLOWING) AS w0, count(1) OVER (PARTITION BY "
+      "c0 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS w1 "
+      "FROM (t_0)");
+
+  // Intervals are read from Parquet as integers.
+  data = makeRowVector(
+      {"c0", "a b"},
+      {makeFlatVector<int32_t>({}, INTERVAL_YEAR_MONTH()),
+       makeFlatVector<int64_t>({})});
+  plan = exec::test::PlanBuilder().values({data}).project({"c0"}).planNode();
+  EXPECT_EQ(
+      queryRunner->toSql(plan),
+      "SELECT c0 AS c0 FROM (SELECT make_ym_interval(0, c0) AS c0, `a b` "
+      "FROM t_0)");
+
+  data = makeRowVector({makeArrayVector<int32_t>({}, INTERVAL_YEAR_MONTH())});
+  plan = exec::test::PlanBuilder().values({data}).project({"c0"}).planNode();
+  EXPECT_EQ(queryRunner->toSql(plan), std::nullopt);
+
+  data = makeRowVector({makeFlatVector<int64_t>({}, INTERVAL_DAY_TIME())});
+  plan = exec::test::PlanBuilder().values({data}).project({"c0"}).planNode();
+  EXPECT_EQ(queryRunner->toSql(plan), std::nullopt);
+
+  data = makeRowVector({makeFlatVector<int64_t>({})});
+  plan =
+      exec::test::PlanBuilder().values({data}).project({"rand()"}).planNode();
+  EXPECT_EQ(queryRunner->toSql(plan), std::nullopt);
+
+  // Other errors are thrown, e.g. for an invalid plan that accesses a missing
+  // struct field.
+  data = makeRowVector({makeRowVector({"x"}, {makeFlatVector<int32_t>({})})});
+  const auto structColumn = std::make_shared<core::FieldAccessTypedExpr>(
+      data->childAt(0)->type(), "c0");
+  plan = exec::test::PlanBuilder()
+             .values({data})
+             .projectExpressions({std::make_shared<core::FieldAccessTypedExpr>(
+                 INTEGER(), structColumn, "missing")})
              .planNode();
   VELOX_ASSERT_RUNTIME_THROW(
-      queryRunner->toSql(plan),
-      "Sort key is not supported in Spark's aggregation");
+      queryRunner->toSql(plan), "Struct field not found: missing");
+}
+
+TEST_F(SparkQueryRunnerTest, isConstantExprSupported) {
+  auto aggregatePool = rootPool_->addAggregateChild("isConstantExprSupported");
+  auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
+      aggregatePool.get(),
+      "unused",
+      "unused",
+      "unused",
+      std::unordered_map<std::string, std::string>{},
+      fuzzer::SparkQueryRunner::kDefaultQueryTimeout);
+  EXPECT_TRUE(queryRunner->isConstantExprSupported(
+      std::make_shared<core::ConstantTypedExpr>(
+          BIGINT(), Variant(int64_t{1}))));
+  EXPECT_TRUE(queryRunner->isConstantExprSupported(
+      std::make_shared<core::ConstantTypedExpr>(
+          makeArrayVector<int32_t>({{1, 2}}))));
+  EXPECT_FALSE(queryRunner->isConstantExprSupported(
+      std::make_shared<core::ConstantTypedExpr>(
+          TIMESTAMP(), Variant(Timestamp(0, 1)))));
+  EXPECT_FALSE(queryRunner->isConstantExprSupported(
+      std::make_shared<core::ConstantTypedExpr>(
+          HUGEINT(), Variant(int128_t{1}))));
 }
 
 } // namespace

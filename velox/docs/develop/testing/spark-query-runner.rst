@@ -80,6 +80,31 @@ match, it indicates that Velox is producing the correct output. If the results d
 suggests a potential issue in Velox that needs to be investigated. You can trigger its test
 referring to :doc:`Fuzzer <fuzzer>`.
 
+SQL Generation
+--------------
+
+The Spark Query Runner converts Velox plans that consist of Values, Project,
+single-step Aggregation and Window nodes to Spark SQL. Expressions are translated
+to the Spark SQL equivalents, e.g. ``add(a, b)`` becomes ``(a + b)``,
+``like(s, p, e)`` becomes ``(s LIKE p ESCAPE e)`` and ``first_ignore_null(x)``
+becomes ``first(x, true)``. ``like(s, p)`` has no escape character, so the
+backslashes in ``p`` are doubled for Spark SQL, which escapes with a backslash by
+default. Constants become literals of the same type, e.g. ``CAST(-5 AS INT)`` and
+``timestamp_micros(1000L)``. Other functions are called by their names. Plans,
+expressions, types and values that cannot be expressed in Spark SQL with the same
+semantics, e.g. nondeterministic functions, partial aggregations, sorted
+aggregations, RANGE frames with offsets, intervals day to second, HUGEINT and
+timestamps with nanoseconds, are reported as not supported by the reference DB.
+``isConstantExprSupported`` returns false for such constants, so the expression
+fuzzer generates them as columns.
+
+The input data is written to Parquet files, which Spark reads as temporary views.
+Spark cannot read struct fields with empty or case-insensitively duplicate names,
+so the fields of such structs are named ``col1``, ``col2``, etc. in the files and
+in the generated SQL. ``to_json`` of such structs is reported as not supported,
+because Spark would write the new names as JSON keys. Year-month intervals are
+written as the number of months and converted back by ``make_ym_interval``.
+
 Error Handling
 --------------
 
@@ -108,8 +133,7 @@ reports for them, and handled as follows.
 These cases are reported as not supported as well:
 
 * The Velox plan cannot be converted to Spark SQL.
-* The input cannot be written to Parquet, e.g. timestamps out of the microsecond range
-  and structs without fields.
+* The input cannot be written to Parquet, e.g. timestamps out of the microsecond range.
 * The results have a type that cannot be converted from Arrow, e.g. day-time intervals.
 * The query runs longer than the timeout and is interrupted. The aggregation fuzzer sets
   the timeout with ``--req_timeout_ms``, which is 5 minutes by default.

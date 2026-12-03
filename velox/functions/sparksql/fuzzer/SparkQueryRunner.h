@@ -71,8 +71,14 @@ class SparkQueryRunner : public velox::exec::test::ReferenceQueryRunner {
   const std::unordered_map<std::string, DataSpec>&
   aggregationFunctionDataSpecs() const override;
 
-  /// Converts Velox query plan to Spark SQL. Supports Values -> Aggregation.
-  /// Values node is converted into reading from 'tmp' table.
+  /// Returns true if 'expr' can be converted to Spark SQL. The fuzzers call it
+  /// for constant expressions.
+  bool isConstantExprSupported(const core::TypedExprPtr& expr) override;
+
+  /// Converts Velox query plan to Spark SQL. Supports Project, Aggregation and
+  /// Window nodes over a Values node, which is converted into reading from a
+  /// temporary view of the input data. Velox Spark functions are mapped to the
+  /// Spark functions or operators they implement.
   /// @return std::nullopt for unsupported cases, which are logged with the
   /// plan.
   std::optional<std::string> toSql(
@@ -93,13 +99,12 @@ class SparkQueryRunner : public velox::exec::test::ReferenceQueryRunner {
   /// Reports kReferenceQueryUnsupported if the runner cannot exchange the query
   /// or its data with Spark: the plan cannot be converted to Spark SQL, the
   /// input cannot be written to Parquet, e.g. timestamps out of the microsecond
-  /// range or structs without fields, or the results have a type that cannot
-  /// be imported from Arrow, e.g. day-time intervals. Spark errors from
-  /// creating the input views and from running the query are reported as
-  /// classifySparkError describes. A query that exceeds the timeout is
-  /// interrupted and reported as kReferenceQueryUnsupported, and so is a gRPC
-  /// RESOURCE_EXHAUSTED error, e.g. for a result batch larger than the 128 MiB
-  /// message size limit.
+  /// range, or the results have a type that cannot be imported from Arrow, e.g.
+  /// day-time intervals. Spark errors from creating the input views and from
+  /// running the query are reported as classifySparkError describes. A query
+  /// that exceeds the timeout is interrupted and reported as
+  /// kReferenceQueryUnsupported, and so is a gRPC RESOURCE_EXHAUSTED error,
+  /// e.g. for a result batch larger than the 128 MiB message size limit.
   ///
   /// Throws if the Spark session configs cannot be set, if the Spark Connect
   /// server cannot be reached or rejects the requests (UNAVAILABLE,
