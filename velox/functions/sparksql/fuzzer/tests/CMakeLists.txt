@@ -17,6 +17,7 @@ add_executable(
   SparkErrorClassifierTest.cpp
   SparkErrorStatus.cpp
   SparkQueryRunnerTest.cpp
+  SparkSqlTest.cpp
 )
 velox_add_test_headers(velox_spark_query_runner_test SparkErrorStatus.h)
 
@@ -30,6 +31,7 @@ target_link_libraries(
   velox_spark_query_runner_test
   PRIVATE
     velox_functions_spark_aggregates
+    velox_functions_spark_window
     velox_spark_query_runner
     velox_functions_spark
     velox_exec_test_lib
