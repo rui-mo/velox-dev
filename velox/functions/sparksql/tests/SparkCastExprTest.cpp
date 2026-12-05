@@ -563,12 +563,11 @@ TEST_F(SparkCastExprTest, realDoubleToBool) {
       makeFlatVector<double>({1.0, 1.1, 0.1, -0.1, -1.0, 0.0000000000001}),
       makeFlatVector<bool>({true, true, true, true, true, true}));
 
-  // TODO: Spark casts NaN to true in all modes.
   testAllModes(
-      makeFlatVector<float>({kNan, kInf}),
-      makeFlatVector<bool>({false, true}),
-      makeFlatVector<bool>({false, true}),
-      makeFlatVector<bool>({true, true}));
+      makeFlatVector<float>({kNan, kInf}), makeFlatVector<bool>({true, true}));
+  testAllModes(
+      makeFlatVector<double>({std::numeric_limits<double>::quiet_NaN()}),
+      makeFlatVector<bool>({true}));
 }
 
 TEST_F(SparkCastExprTest, realDoubleToIntegral) {
