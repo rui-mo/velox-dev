@@ -37,7 +37,6 @@ message StorageLevel {
   int32 replication = 5;
 }
 
-
 // ResourceInformation to hold information about a type of Resource.
 // The corresponding class is 'org.apache.spark.resource.ResourceInformation'
 message ResourceInformation {

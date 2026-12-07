@@ -44,7 +44,8 @@ message MlCommand {
 
   // Command for estimator.fit(dataset)
   message Fit {
-    // (Required) Estimator information (its type should be OPERATOR_TYPE_ESTIMATOR)
+    // (Required) Estimator information (its type should be
+    // OPERATOR_TYPE_ESTIMATOR)
     MlOperator estimator = 1;
     // (Optional) parameters of the Estimator
     optional MlParams params = 2;
@@ -62,10 +63,10 @@ message MlCommand {
   }
 
   // Force to clean up all the ML cached objects
-  message CleanCache { }
+  message CleanCache {}
 
   // Get the information of all the ML cached objects
-  message GetCacheInfo { }
+  message GetCacheInfo {}
 
   // Command to write ML operator
   message Write {
@@ -76,7 +77,8 @@ message MlCommand {
       // The cached model
       ObjectRef obj_ref = 2;
     }
-    // (Optional) The parameters of operator which could be estimator/evaluator or a cached model
+    // (Optional) The parameters of operator which could be estimator/evaluator
+    // or a cached model
     optional MlParams params = 3;
     // (Required) Save the ML instance to the path
     string path = 4;
@@ -96,7 +98,8 @@ message MlCommand {
 
   // Command for evaluator.evaluate(dataset)
   message Evaluate {
-    // (Required) Evaluator information (its type should be OPERATOR_TYPE_EVALUATOR)
+    // (Required) Evaluator information (its type should be
+    // OPERATOR_TYPE_EVALUATOR)
     MlOperator evaluator = 1;
     // (Optional) parameters of the Evaluator
     optional MlParams params = 2;
@@ -131,7 +134,8 @@ message MlCommandResult {
   // Represents an operator info
   message MlOperatorInfo {
     oneof type {
-      // The cached object which could be a model or summary evaluated by a model
+      // The cached object which could be a model or summary evaluated by a
+      // model
       ObjectRef obj_ref = 1;
       // Operator name
       string name = 2;

@@ -69,7 +69,7 @@ message Catalog {
 }
 
 // See `spark.catalog.currentDatabase`
-message CurrentDatabase { }
+message CurrentDatabase {}
 
 // See `spark.catalog.setCurrentDatabase`
 message SetCurrentDatabase {
@@ -223,7 +223,7 @@ message UncacheTable {
 }
 
 // See `spark.catalog.clearCache`
-message ClearCache { }
+message ClearCache {}
 
 // See `spark.catalog.refreshTable`
 message RefreshTable {
@@ -238,7 +238,7 @@ message RefreshByPath {
 }
 
 // See `spark.catalog.currentCatalog`
-message CurrentCatalog { }
+message CurrentCatalog {}
 
 // See `spark.catalog.setCurrentCatalog`
 message SetCurrentCatalog {

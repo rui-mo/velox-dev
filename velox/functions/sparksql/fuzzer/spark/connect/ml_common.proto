@@ -31,7 +31,8 @@ message MlParams {
   map<string, Expression.Literal> params = 1;
 }
 
-// MLOperator represents the ML operators like (Estimator, Transformer or Evaluator)
+// MLOperator represents the ML operators like (Estimator, Transformer or
+// Evaluator)
 message MlOperator {
   // (Required) The qualified name of the ML operator.
   string name = 1;
